@@ -212,15 +212,12 @@ final class Catalog {
 			return array();
 		}
 
-		$groups = acf_get_field_groups(
-			array(
-				'post_type' => $post_type,
-			)
-		);
+		$groups = acf_get_field_groups();
 		$schema = array();
+		$seen   = array();
 
 		foreach ( $groups as $group ) {
-			if ( self::group_is_block_only( $group ) ) {
+			if ( self::group_is_block_only( $group ) || ! self::group_targets_post_type( $group, $post_type ) ) {
 				continue;
 			}
 
@@ -231,11 +228,51 @@ final class Catalog {
 			}
 
 			foreach ( self::simplify_fields( $fields ) as $field ) {
-				$schema[] = $field;
+				$name = (string) $field['name'];
+
+				// Staging can hold duplicate copies of the same group. The first name wins.
+				if ( isset( $seen[ $name ] ) ) {
+					continue;
+				}
+
+				$seen[ $name ] = true;
+				$schema[]      = $field;
 			}
 		}
 
 		return $schema;
+	}
+
+	/**
+	 * Whether a field group is stored on this post type.
+	 *
+	 * Extra rules, such as a webinar term, still count. The editor can require
+	 * that term while the migration writes the same fields.
+	 *
+	 * @param array<string, mixed> $group Field group.
+	 */
+	private static function group_targets_post_type( array $group, string $post_type ): bool {
+		if ( empty( $group['location'] ) || ! is_array( $group['location'] ) ) {
+			return false;
+		}
+
+		foreach ( $group['location'] as $rules ) {
+			if ( ! is_array( $rules ) ) {
+				continue;
+			}
+
+			foreach ( $rules as $rule ) {
+				if ( ! is_array( $rule ) ) {
+					continue;
+				}
+
+				if ( 'post_type' === ( $rule['param'] ?? '' ) && '==' === ( $rule['operator'] ?? '' ) && $post_type === ( $rule['value'] ?? '' ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
 	}
 
 	/**

@@ -748,6 +748,10 @@ final class Content {
 
 				$string = (string) $value;
 
+				if ( 'webinar_form_embed' === (string) $field['name'] ) {
+					return self::hubspot_form_embed( $string );
+				}
+
 				if ( 'wysiwyg' === $type ) {
 					return self::sanitized_html( $string );
 				}
@@ -863,6 +867,26 @@ final class Content {
 		}
 
 		return $id;
+	}
+
+	/**
+	 * HubSpot form snippet for the webinar registration field.
+	 *
+	 * The usual textarea sanitizer removes script tags, which deletes the embed.
+	 * Only js.hsforms.net and an hbspt.forms.create call are kept.
+	 */
+	private static function hubspot_form_embed( string $html ): string {
+		$html = trim( preg_replace( '/\s+on[a-z]+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)/i', '', $html ) ?? '' );
+
+		if ( '' === $html || ! preg_match( '/hbspt\.forms\.create/i', $html ) ) {
+			throw new Content_Exception( 'The form embed must be a HubSpot form snippet.' );
+		}
+
+		if ( preg_match( '/<script\b[^>]*\bsrc\s*=\s*([\'"])(.*?)\1/i', $html, $src ) && ! preg_match( '#^https?:\/\/js\.hsforms\.net\/#i', $src[2] ) ) {
+			throw new Content_Exception( 'The form embed can only load the HubSpot script.' );
+		}
+
+		return $html;
 	}
 
 	/**
