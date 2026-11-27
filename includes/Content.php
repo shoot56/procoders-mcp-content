@@ -25,22 +25,65 @@ final class Content {
 	private const MAX_REPEATER_ROWS = 100;
 
 	/**
-	 * @param array<int, mixed> $blocks    Block tree from the ability input.
-	 * @param string            $post_type Post type the blocks will be saved on.
+	 * Custom HTML blocks of the post being updated, by ref. Filled for one call.
+	 *
+	 * @var array<string, array<string, mixed>>
 	 */
-	public static function blocks_to_html( array $blocks, string $post_type ): string {
+	private static array $existing_refs = array();
+
+	/**
+	 * @param array<int, mixed> $blocks          Block tree from the ability input.
+	 * @param string            $post_type       Post type the blocks will be saved on.
+	 * @param string            $current_content Saved content, so {"ref": "…"} can keep an existing Custom HTML block as is.
+	 */
+	public static function blocks_to_html( array $blocks, string $post_type, string $current_content = '' ): string {
 		$parsed = array();
 		$count  = 0;
 
-		foreach ( $blocks as $block ) {
-			if ( ! is_array( $block ) ) {
-				throw new Content_Exception( 'Each block must be an object.' );
-			}
+		self::$existing_refs = array();
+		self::collect_refs( parse_blocks( $current_content ) );
 
-			$parsed[] = self::to_parsed_block( $block, $post_type, null, 1, $count );
+		try {
+			foreach ( $blocks as $block ) {
+				if ( ! is_array( $block ) ) {
+					throw new Content_Exception( 'Each block must be an object.' );
+				}
+
+				$parsed[] = self::to_parsed_block( $block, $post_type, null, 1, $count );
+			}
+		} finally {
+			self::$existing_refs = array();
 		}
 
 		return serialize_blocks( $parsed );
+	}
+
+	/**
+	 * Short, stable ID for a Custom HTML block, based on its markup.
+	 *
+	 * @param array<string, mixed> $block Parsed block.
+	 */
+	private static function block_ref( array $block ): string {
+		return substr( md5( (string) ( $block['innerHTML'] ?? '' ) ), 0, 12 );
+	}
+
+	/**
+	 * @param array<int, mixed> $blocks Parsed blocks.
+	 */
+	private static function collect_refs( array $blocks ): void {
+		foreach ( $blocks as $block ) {
+			if ( ! is_array( $block ) || empty( $block['blockName'] ) ) {
+				continue;
+			}
+
+			if ( 'core/html' === $block['blockName'] ) {
+				self::$existing_refs[ self::block_ref( $block ) ] = $block;
+			}
+
+			if ( ! empty( $block['innerBlocks'] ) && is_array( $block['innerBlocks'] ) ) {
+				self::collect_refs( $block['innerBlocks'] );
+			}
+		}
 	}
 
 	/**
@@ -79,6 +122,9 @@ final class Content {
 			$allowed[ $field['name'] ] = $field;
 		}
 
+		// Validate every field first, so one bad value does not leave the post half saved.
+		$pending = array();
+
 		foreach ( $fields as $name => $value ) {
 			$name = (string) $name;
 
@@ -86,8 +132,12 @@ final class Content {
 				throw new Content_Exception( sprintf( 'Field "%s" is not on this post type.', $name ) );
 			}
 
-			$stored = self::store_value( $allowed[ $name ], $value );
-			update_field( $name, $stored, $post_id );
+			$pending[ $name ] = self::store_value( $allowed[ $name ], $value );
+		}
+
+		foreach ( $pending as $name => $stored ) {
+			$key = (string) ( $allowed[ $name ]['key'] ?? '' );
+			update_field( '' !== $key ? $key : $name, $stored, $post_id );
 		}
 	}
 
@@ -108,10 +158,56 @@ final class Content {
 				continue;
 			}
 
-			$values[ $field['name'] ] = $raw;
+			$values[ $field['name'] ] = self::raw_to_names( $field, $raw );
 		}
 
 		return $values;
+	}
+
+	/**
+	 * Unformatted repeater and group values are keyed by field key. Return them
+	 * keyed by sub field name, the same shape update-post accepts.
+	 *
+	 * @param array<string, mixed> $field Schema field.
+	 */
+	private static function raw_to_names( array $field, mixed $raw ): mixed {
+		$type = (string) $field['type'];
+
+		if ( ! in_array( $type, array( 'repeater', 'group' ), true ) || ! is_array( $raw ) ) {
+			return $raw;
+		}
+
+		$by_key = array();
+
+		foreach ( $field['sub_fields'] ?? array() as $sub ) {
+			if ( is_array( $sub ) ) {
+				$by_key[ (string) $sub['key'] ]  = $sub;
+				$by_key[ (string) $sub['name'] ] = $sub;
+			}
+		}
+
+		$rows = 'group' === $type ? array( $raw ) : array_values( $raw );
+		$out  = array();
+
+		foreach ( $rows as $row ) {
+			if ( ! is_array( $row ) ) {
+				continue;
+			}
+
+			$named = array();
+
+			foreach ( $row as $key => $value ) {
+				$sub = $by_key[ (string) $key ] ?? null;
+
+				if ( null !== $sub ) {
+					$named[ $sub['name'] ] = self::raw_to_names( $sub, $value );
+				}
+			}
+
+			$out[] = $named;
+		}
+
+		return 'group' === $type ? ( $out[0] ?? array() ) : $out;
 	}
 
 	/**
@@ -270,6 +366,17 @@ final class Content {
 			throw new Content_Exception( sprintf( 'Block "%s" is not enabled for this post type.', $name ) );
 		}
 
+		// Keep an existing Custom HTML block byte for byte, without resending it.
+		if ( 'core/html' === $name && isset( $node['ref'] ) && ! isset( $node['html'] ) && ! isset( $node['text'] ) ) {
+			$ref = is_scalar( $node['ref'] ) ? (string) $node['ref'] : '';
+
+			if ( ! isset( self::$existing_refs[ $ref ] ) ) {
+				throw new Content_Exception( sprintf( 'No Custom HTML block with ref "%s" in the saved post.', $ref ) );
+			}
+
+			return self::$existing_refs[ $ref ];
+		}
+
 		$parents = Catalog::parents_of( $name );
 
 		if ( array() !== $parents && ( null === $parent || ! in_array( $parent, $parents, true ) ) ) {
@@ -304,7 +411,7 @@ final class Content {
 		}
 
 		if ( str_starts_with( $name, 'core/' ) ) {
-			return self::core_block( $name, $node, $inner );
+			return self::core_block( $name, $node, $inner, $post_type );
 		}
 
 		$schema = Catalog::block_field_schema( $name );
@@ -346,13 +453,23 @@ final class Content {
 	 * @param array<int, array<string, mixed>>  $inner Parsed children.
 	 * @return array<string, mixed>
 	 */
-	private static function core_block( string $name, array $node, array $inner ): array {
+	private static function core_block( string $name, array $node, array $inner, string $post_type ): array {
 		$attrs         = array();
 		$html          = '';
 		$inner_content = array();
 
 		if ( isset( $node['html'] ) && is_string( $node['html'] ) && '' !== $node['html'] ) {
-			$html = self::sanitized_html( $node['html'] );
+			$html = self::block_html( $name, $node['html'], $post_type );
+		}
+
+		// Custom classes on the root tag (for example is-style-label-style) go into
+		// the block comment too, so the editor does not flag the block as invalid.
+		if ( '' !== $html && in_array( $name, array( 'core/paragraph', 'core/heading' ), true ) ) {
+			$class_name = self::custom_root_classes( $html, 'core/heading' === $name ? array( 'wp-block-heading' ) : array() );
+
+			if ( '' !== $class_name ) {
+				$attrs['className'] = $class_name;
+			}
 		}
 
 		$text = '';
@@ -451,8 +568,8 @@ final class Content {
 				break;
 
 			case 'core/html':
-				if ( '' === $html ) {
-					$html = self::sanitized_html( $text );
+				if ( '' === $html && '' !== $text ) {
+					$html = self::block_html( $name, $text, $post_type );
 				}
 				break;
 
@@ -492,6 +609,11 @@ final class Content {
 
 			if ( isset( $block['attrs']['id'] ) ) {
 				$item['id'] = (int) $block['attrs']['id'];
+			}
+
+			// Send {"name":"core/html","ref":"…"} back in update-post to keep this block unchanged.
+			if ( 'core/html' === $name ) {
+				$item['ref'] = self::block_ref( $block );
 			}
 		} else {
 			$data   = array();
@@ -807,6 +929,13 @@ final class Content {
 					'target' => $target,
 				);
 
+			case 'repeater':
+			case 'group':
+				return self::store_rows( $field, $value );
+
+			case 'post_object':
+				return self::post_object_id( $field, $value );
+
 			case 'checkbox':
 			case 'select':
 				if ( is_array( $value ) ) {
@@ -838,6 +967,97 @@ final class Content {
 	}
 
 	/**
+	 * Post-level repeater or group. ACF accepts rows keyed by sub field key.
+	 *
+	 * @param array<string, mixed> $field Schema field.
+	 * @return array<int|string, mixed>
+	 */
+	private static function store_rows( array $field, mixed $value ): array {
+		$is_group = 'group' === (string) $field['type'];
+
+		if ( ! is_array( $value ) ) {
+			throw new Content_Exception( sprintf( 'Field "%s" needs %s.', $field['name'], $is_group ? 'an object' : 'a list of rows' ) );
+		}
+
+		$rows = $is_group ? array( $value ) : array_values( $value );
+
+		if ( count( $rows ) > self::MAX_REPEATER_ROWS ) {
+			throw new Content_Exception( sprintf( 'Repeater "%s" has too many rows.', $field['name'] ) );
+		}
+
+		$out = array();
+
+		foreach ( $rows as $row ) {
+			if ( ! is_array( $row ) ) {
+				throw new Content_Exception( sprintf( 'Rows of "%s" must be objects.', $field['name'] ) );
+			}
+
+			$clean = array();
+
+			foreach ( $field['sub_fields'] ?? array() as $sub ) {
+				if ( ! is_array( $sub ) || ! array_key_exists( $sub['name'], $row ) ) {
+					continue;
+				}
+
+				$clean[ (string) $sub['key'] ] = self::store_value( $sub, $row[ $sub['name'] ] );
+			}
+
+			$out[] = $clean;
+		}
+
+		return $is_group ? ( $out[0] ?? array() ) : $out;
+	}
+
+	/**
+	 * A post object field, such as a Modal picker. The post must be readable and
+	 * match the post types the field allows.
+	 *
+	 * @param array<string, mixed> $field Schema field.
+	 */
+	private static function post_object_id( array $field, mixed $value ): int {
+		if ( is_array( $value ) && isset( $value['id'] ) ) {
+			$value = $value['id'];
+		}
+
+		if ( ! is_scalar( $value ) ) {
+			throw new Content_Exception( sprintf( 'Field "%s" needs a post ID.', $field['name'] ) );
+		}
+
+		$id    = absint( $value );
+		$types = self::allowed_post_types( $field );
+
+		if ( $id <= 0 || ! get_post( $id ) || ! current_user_can( 'read_post', $id ) ) {
+			throw new Content_Exception( sprintf( 'Field "%s" needs a post you can read.', $field['name'] ) );
+		}
+
+		if ( array() !== $types && ! in_array( get_post_type( $id ), $types, true ) ) {
+			throw new Content_Exception( sprintf( 'Field "%s" only accepts: %s.', $field['name'], implode( ', ', $types ) ) );
+		}
+
+		return $id;
+	}
+
+	/**
+	 * @param array<string, mixed> $field Schema field.
+	 * @return array<int, string>
+	 */
+	private static function allowed_post_types( array $field ): array {
+		if ( isset( $field['post_type'] ) && is_array( $field['post_type'] ) ) {
+			return array_values( array_filter( array_map( 'strval', $field['post_type'] ) ) );
+		}
+
+		if ( function_exists( 'acf_get_field' ) && ! empty( $field['key'] ) ) {
+			$acf = acf_get_field( (string) $field['key'] );
+
+			if ( is_array( $acf ) && ! empty( $acf['post_type'] ) ) {
+				return array_values( array_filter( array_map( 'strval', (array) $acf['post_type'] ) ) );
+			}
+		}
+
+		return array();
+	}
+
+	/**
 	 * Confirm an attachment can be embedded. SVG and HTML are rejected.
 	 */
 	public static function assert_usable_media( int $id, string $kind ): void {
@@ -859,14 +1079,59 @@ final class Content {
 			throw new Content_Exception( sprintf( 'Field "%s" needs an attachment ID.', $name ) );
 		}
 
+		$path = (string) get_attached_file( $id );
 		$mime = (string) get_post_mime_type( $id );
-		$ext  = strtolower( (string) pathinfo( (string) get_attached_file( $id ), PATHINFO_EXTENSION ) );
+		$ext  = strtolower( (string) pathinfo( $path, PATHINFO_EXTENSION ) );
+
+		// An SVG already in the media library may be referenced as an image.
+		// Uploading SVG stays blocked; the file itself must also look inert.
+		if ( 'image/svg+xml' === $mime && 'svg' === $ext && in_array( $kind, array( 'image', 'file' ), true ) ) {
+			if ( ! self::svg_is_inert( $path ) ) {
+				throw new Content_Exception( sprintf( 'Field "%s": that SVG contains scripts or external references.', $name ) );
+			}
+
+			return $id;
+		}
 
 		if ( ! self::mime_allowed( $mime, $kind ) || self::extension_blocked( $ext ) ) {
 			throw new Content_Exception( sprintf( 'Field "%s" does not allow that file type.', $name ) );
 		}
 
 		return $id;
+	}
+
+	/**
+	 * Reject SVG files that could run code if opened directly: scripts, event
+	 * handlers, javascript: URLs, foreignObject, and external references.
+	 */
+	private static function svg_is_inert( string $path ): bool {
+		if ( '' === $path || ! is_readable( $path ) || filesize( $path ) > 1048576 ) {
+			return false;
+		}
+
+		$svg = (string) file_get_contents( $path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local attachment.
+
+		if ( '' === $svg || ! preg_match( '/<svg[\s>]/i', $svg ) ) {
+			return false;
+		}
+
+		$patterns = array(
+			'/<script\b/i',
+			'/<foreignObject\b/i',
+			'/<!ENTITY/i',
+			'/\son[a-z]+\s*=/i',
+			'/javascript\s*:/i',
+			'/(?:xlink:)?href\s*=\s*["\']\s*(?!#|data:image\/)[^"\']+/i',
+			'/@import\b/i',
+		);
+
+		foreach ( $patterns as $pattern ) {
+			if ( preg_match( $pattern, $svg ) ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	/**
@@ -894,6 +1159,140 @@ final class Content {
 	 */
 	private static function sanitized_html( string $html ): string {
 		return wp_kses( $html, wp_kses_allowed_html( 'post' ) );
+	}
+
+	/**
+	 * HTML for a core block. Custom HTML keeps its own <style> and <script> only
+	 * when the post type allows raw HTML, the user has unfiltered_html, and the
+	 * markup is isolated. Everything else goes through the post allowlist.
+	 */
+	private static function block_html( string $name, string $html, string $post_type ): string {
+		if ( 'core/html' === $name && Access::allows_raw_html( $post_type ) && current_user_can( 'unfiltered_html' ) ) {
+			self::assert_isolated_html( $html );
+			return $html;
+		}
+
+		return self::sanitized_html( $html );
+	}
+
+	/**
+	 * Raw Custom HTML must not reach the rest of the page:
+	 * - one data-slot="…" root, and every CSS selector starts with it;
+	 * - no global CSS (@import, @font-face, :root, html, body);
+	 * - scripts are inline IIFEs, with no src;
+	 * - no inline event handlers, javascript: URLs, iframes, or document-level tags.
+	 */
+	private static function assert_isolated_html( string $html ): void {
+		if ( ! preg_match( '/\bdata-slot\s*=\s*"([a-z0-9][a-z0-9_-]*)"/i', $html, $slot ) ) {
+			throw new Content_Exception( 'Custom HTML needs a root element with data-slot="name".' );
+		}
+
+		$scope = '[data-slot="' . $slot[1] . '"]';
+
+		// Look at markup without script and style bodies, which hold JS and CSS text.
+		$markup = (string) preg_replace( '#<(script|style)\b[^>]*>.*?</\1\s*>#is', '', $html );
+
+		if ( preg_match( '/<(iframe|object|embed|link|meta|base|form)\b/i', $markup, $tag ) ) {
+			throw new Content_Exception( sprintf( 'Custom HTML cannot contain <%s>.', strtolower( $tag[1] ) ) );
+		}
+
+		if ( preg_match( '/\son[a-z]+\s*=/i', $markup ) || preg_match( '/javascript\s*:/i', $markup ) ) {
+			throw new Content_Exception( 'Custom HTML cannot use inline event handlers or javascript: URLs. Put the code in the scoped script.' );
+		}
+
+		preg_match_all( '#<style\b[^>]*>(.*?)</style\s*>#is', $html, $styles );
+
+		foreach ( $styles[1] as $css ) {
+			self::assert_scoped_css( (string) $css, $scope );
+		}
+
+		preg_match_all( '#<script\b([^>]*)>(.*?)</script\s*>#is', $html, $scripts, PREG_SET_ORDER );
+
+		foreach ( $scripts as $script ) {
+			if ( preg_match( '/\bsrc\s*=/i', $script[1] ) ) {
+				throw new Content_Exception( 'Custom HTML cannot load external scripts.' );
+			}
+
+			if ( preg_match( '/\btype\s*=\s*["\']?module/i', $script[1] ) ) {
+				throw new Content_Exception( 'Custom HTML scripts cannot be modules.' );
+			}
+
+			$code = trim( (string) $script[2] );
+
+			if ( '' !== $code && ! preg_match( '/^(?:"use strict";\s*)?[!;]?\s*\(\s*(?:function\b|\(\s*\)\s*=>|async\b)/', $code ) ) {
+				throw new Content_Exception( 'Custom HTML scripts must be wrapped in an IIFE, for example (function(){ … })();' );
+			}
+		}
+	}
+
+	/**
+	 * Every selector must start with the block scope. Keyframe steps are allowed.
+	 */
+	private static function assert_scoped_css( string $css, string $scope ): void {
+		$css = (string) preg_replace( '#/\*.*?\*/#s', '', $css );
+
+		if ( preg_match( '/@(import|font-face|namespace|charset|page|property|layer)\b/i', $css, $rule ) ) {
+			throw new Content_Exception( sprintf( 'Custom HTML CSS cannot use @%s.', strtolower( $rule[1] ) ) );
+		}
+
+		// Text right before each "{" is a selector list or an at-rule prelude.
+		// Nested CSS must repeat the scope too; that keeps the check simple.
+		preg_match_all( '/([^{};]+)\{/', $css, $preludes );
+		$in_keyframes = false;
+
+		foreach ( $preludes[1] as $prelude ) {
+			$prelude = trim( $prelude );
+
+			if ( '' === $prelude ) {
+				continue;
+			}
+
+			if ( preg_match( '/^@(-[a-z]+-)?keyframes\b/i', $prelude ) ) {
+				$in_keyframes = true;
+				continue;
+			}
+
+			if ( preg_match( '/^@(media|supports|container)\b/i', $prelude ) ) {
+				$in_keyframes = false;
+				continue;
+			}
+
+			foreach ( explode( ',', $prelude ) as $selector ) {
+				$selector = trim( $selector );
+
+				if ( '' === $selector ) {
+					continue;
+				}
+
+				if ( $in_keyframes && preg_match( '/^(from|to|\d+(\.\d+)?%)$/i', $selector ) ) {
+					continue;
+				}
+
+				if ( ! str_starts_with( $selector, $scope ) ) {
+					throw new Content_Exception( sprintf( 'CSS selector "%s" must start with %s.', $selector, $scope ) );
+				}
+			}
+		}
+	}
+
+	/**
+	 * Classes on the root tag other than the block's own default class.
+	 *
+	 * @param array<int, string> $defaults Classes the block adds itself.
+	 */
+	private static function custom_root_classes( string $html, array $defaults ): string {
+		if ( ! preg_match( '/^\s*<[a-z0-9]+\b[^>]*\bclass\s*=\s*"([^"]*)"/i', $html, $match ) ) {
+			return '';
+		}
+
+		$classes = array_filter(
+			preg_split( '/\s+/', trim( $match[1] ) ) ?: array(),
+			static function ( string $class ) use ( $defaults ): bool {
+				return '' !== $class && ! in_array( $class, $defaults, true );
+			}
+		);
+
+		return implode( ' ', array_map( 'sanitize_html_class', $classes ) );
 	}
 
 	private static function mime_allowed( string $mime, string $kind ): bool {

@@ -48,7 +48,7 @@ final class Abilities {
 		self::add( 'list-posts', __( 'List posts of an enabled post type.', 'procoders-mcp-content' ), true, array( self::class, 'list_posts' ), self::can_read_type_input( ... ) );
 		self::add( 'get-post', __( 'Get one post, including structured blocks and fields.', 'procoders-mcp-content' ), true, array( self::class, 'get_post' ), self::can_read_post_input( ... ) );
 		self::add( 'create-post', __( 'Create a post. Content is a list of blocks with field values. Author is a user ID, login, or email. Date is the original local datetime. A term may be an object with name and parent.', 'procoders-mcp-content' ), false, array( self::class, 'create_post' ), self::can_create_input( ... ) );
-		self::add( 'update-post', __( 'Update a post. Only provided fields, blocks, terms, author, and date change. A term may be an object with name and parent.', 'procoders-mcp-content' ), false, array( self::class, 'update_post' ), self::can_update_input( ... ) );
+		self::add( 'update-post', __( 'Update a post. Only provided fields, blocks, terms, author, and date change. Content replaces the whole post: keep an existing Custom HTML block by sending {"name":"core/html","ref":"…"} with the ref from get-post. Repeater and group fields take rows keyed by sub field name. A term may be an object with name and parent.', 'procoders-mcp-content' ), false, array( self::class, 'update_post' ), self::can_update_input( ... ) );
 		self::add( 'upload-media', __( 'Download a file from a URL into the media library.', 'procoders-mcp-content' ), false, array( self::class, 'upload_media' ), self::can_upload( ... ) );
 	}
 
@@ -192,17 +192,20 @@ final class Abilities {
 			throw new Content_Exception( 'Title is required.' );
 		}
 
+		// wp_insert_post() unslashes its input; slash so block JSON keeps backslashes.
 		$post_id = wp_insert_post(
-			array_merge(
-				array(
-					'post_type'    => $post_type,
-					'post_title'   => $title,
-					'post_status'  => self::resolve_status( $post_type, $input['status'] ?? 'draft', true ),
-					'post_excerpt' => isset( $input['excerpt'] ) ? self::text_value( $input['excerpt'], 'Excerpt', true ) : '',
-					'post_name'    => isset( $input['slug'] ) ? sanitize_title( self::text_value( $input['slug'], 'Slug' ) ) : '',
-					'post_content' => self::content_from_input( $input, $post_type ),
-				),
-				self::authorship_from_input( $input, $post_type )
+			wp_slash(
+				array_merge(
+					array(
+						'post_type'    => $post_type,
+						'post_title'   => $title,
+						'post_status'  => self::resolve_status( $post_type, $input['status'] ?? 'draft', true ),
+						'post_excerpt' => isset( $input['excerpt'] ) ? self::text_value( $input['excerpt'], 'Excerpt', true ) : '',
+						'post_name'    => isset( $input['slug'] ) ? sanitize_title( self::text_value( $input['slug'], 'Slug' ) ) : '',
+						'post_content' => self::content_from_input( $input, $post_type ),
+					),
+					self::authorship_from_input( $input, $post_type )
+				)
 			),
 			true
 		);
@@ -256,13 +259,15 @@ final class Abilities {
 		}
 
 		if ( array_key_exists( 'content', $input ) ) {
-			$post_data['post_content'] = self::content_from_input( $input, $post->post_type );
+			$post_data['post_content'] = self::content_from_input( $input, $post->post_type, $post->post_content );
 		}
 
 		$post_data = array_merge( $post_data, self::authorship_from_input( $input, $post->post_type ) );
 
 		if ( count( $post_data ) > 1 ) {
-			$result = wp_update_post( $post_data, true );
+			// wp_update_post() unslashes its input. Slash first so backslashes in
+			// block JSON (\n, \", \u…) survive.
+			$result = wp_update_post( wp_slash( $post_data ), true );
 
 			if ( is_wp_error( $result ) ) {
 				throw new Content_Exception( $result->get_error_message() );
@@ -683,9 +688,10 @@ final class Abilities {
 	}
 
 	/**
-	 * @param array<string, mixed> $input Ability input.
+	 * @param array<string, mixed> $input           Ability input.
+	 * @param string               $current_content Saved content, for {"ref": "…"} Custom HTML blocks.
 	 */
-	private static function content_from_input( array $input, string $post_type ): string {
+	private static function content_from_input( array $input, string $post_type, string $current_content = '' ): string {
 		if ( ! array_key_exists( 'content', $input ) || null === $input['content'] ) {
 			return '';
 		}
@@ -694,7 +700,7 @@ final class Abilities {
 			throw new Content_Exception( 'Content must be a list of blocks.' );
 		}
 
-		return Content::blocks_to_html( $input['content'], $post_type );
+		return Content::blocks_to_html( $input['content'], $post_type, $current_content );
 	}
 
 	/**

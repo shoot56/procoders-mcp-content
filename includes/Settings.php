@@ -64,6 +64,7 @@ final class Settings {
 		echo '<th>' . esc_html__( 'Access', 'procoders-mcp-content' ) . '</th>';
 		echo '<th>' . esc_html__( 'Trash', 'procoders-mcp-content' ) . '</th>';
 		echo '<th>' . esc_html__( 'Create terms', 'procoders-mcp-content' ) . '</th>';
+		echo '<th>' . esc_html__( 'Raw Custom HTML', 'procoders-mcp-content' ) . '</th>';
 		echo '</tr></thead><tbody>';
 
 		foreach ( $types as $name => $object ) {
@@ -83,9 +84,10 @@ final class Settings {
 			echo '</select></td>';
 			echo '<td><input type="checkbox" name="procoders_mcp_content[post_types][' . esc_attr( $name ) . '][allow_trash]" value="1" ' . checked( ! empty( $row['allow_trash'] ), true, false ) . ' /></td>';
 			echo '<td><input type="checkbox" name="procoders_mcp_content[post_types][' . esc_attr( $name ) . '][allow_create_terms]" value="1" ' . checked( ! empty( $row['allow_create_terms'] ), true, false ) . ' /></td>';
+			echo '<td><input type="checkbox" name="procoders_mcp_content[post_types][' . esc_attr( $name ) . '][allow_raw_html]" value="1" ' . checked( ! empty( $row['allow_raw_html'] ), true, false ) . ' /></td>';
 			echo '</tr>';
 
-			echo '<tr><td colspan="4">';
+			echo '<tr><td colspan="5">';
 			echo '<details><summary>' . esc_html( sprintf( /* translators: %d: block count */ __( 'Blocks (%d)', 'procoders-mcp-content' ), count( $blocks ) ) ) . '</summary>';
 			echo '<p class="description">' . esc_html__( 'Checked blocks can be written into this post type. Nested blocks can only be placed inside their parent.', 'procoders-mcp-content' ) . '</p>';
 			echo '<div style="columns:2;margin:0.5em 0 1em">';
@@ -152,6 +154,7 @@ final class Settings {
 				'level'              => $level,
 				'allow_trash'        => ! empty( $row['allow_trash'] ),
 				'allow_create_terms' => ! empty( $row['allow_create_terms'] ),
+				'allow_raw_html'     => ! empty( $row['allow_raw_html'] ),
 				'disabled_blocks'    => array_values( array_diff( $available, $checked ) ),
 			);
 		}

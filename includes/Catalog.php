@@ -336,6 +336,11 @@ final class Catalog {
 				$item['choices'] = $field['choices'];
 			}
 
+			// Post pickers list the post types they accept, for example "modals".
+			if ( in_array( $field['type'], array( 'post_object', 'relationship' ), true ) && ! empty( $field['post_type'] ) ) {
+				$item['post_type'] = array_values( array_map( 'strval', (array) $field['post_type'] ) );
+			}
+
 			if ( ! empty( $field['sub_fields'] ) && is_array( $field['sub_fields'] ) ) {
 				$item['sub_fields'] = self::simplify_fields( $field['sub_fields'] );
 			}

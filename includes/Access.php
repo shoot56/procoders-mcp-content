@@ -91,6 +91,20 @@ final class Access {
 		return ! empty( $row['allow_create_terms'] );
 	}
 
+	/**
+	 * Custom HTML blocks may keep scoped <style> and <script>. Needs Draft access;
+	 * the user must also have unfiltered_html, which Content checks.
+	 */
+	public static function allows_raw_html( string $post_type ): bool {
+		if ( ! self::allows( $post_type, 'draft' ) ) {
+			return false;
+		}
+
+		$row = self::row( $post_type );
+
+		return ! empty( $row['allow_raw_html'] );
+	}
+
 	public static function allows_media_upload(): bool {
 		return self::settings()['allow_media_upload'];
 	}
